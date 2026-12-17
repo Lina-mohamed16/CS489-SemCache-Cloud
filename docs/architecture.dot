@@ -1,0 +1,35 @@
+digraph G {
+ graph [rankdir=TB, bgcolor="white", pad=.25, nodesep=.35, ranksep=.55, fontname="DejaVu Sans", labelloc=t, label="SEMCACHE LAB  |  DEPLOYED AWS ARCHITECTURE\nStockholm · eu-north-1 · 17 December 2026", fontsize=20, splines=polyline];
+ node [shape=box, style="rounded,filled", fontname="DejaVu Sans", fontsize=10, margin=".16,.11", color="#64748b", fillcolor="#f8fafc", fontcolor="#172b43"];
+ edge [fontname="DejaVu Sans", fontsize=8, color="#64748b", fontcolor="#334155", arrowsize=.65];
+ browser [label="Team browser / allowed public IPv4 /32", fillcolor="#e2e8f0"];
+ subgraph cluster_aws {label="AWS Cloud  /  eu-north-1"; color="#64748b"; style=rounded; fontname="DejaVu Sans";
+ cf [label="CloudFormation\nInfrastructure as code", fillcolor="#f1e8ff"];
+ iam [label="IAM EC2 instance profile\nScoped workload policy + SSM", fillcolor="#fee2e2"];
+ cw [label="CloudWatch\nDashboard · logs · scaling alarms", fillcolor="#fce7f3"];
+ ssm [label="Systems Manager\nSession Manager", fillcolor="#fee2e2"];
+ subgraph cluster_vpc {label="VPC 10.0.0.0/16"; color="#16a34a"; style=rounded;
+ igw [label="Internet gateway", fillcolor="#ede9fe"];
+ alb [label="Application Load Balancer\nHTTP :80 · allowed /32\nAcross both public subnets", fillcolor="#ede9fe"];
+ asg [label="Auto Scaling group / launch template\nmin 1 · desired initially 1 · max 2\n30 requests/target/min · warm-up 600 s", fillcolor="#ffedd5"];
+ subgraph cluster_a {label="AZ A · eu-north-1a"; color="#94a3b8"; style=rounded;
+ subgraph cluster_apub {label="Public 10.0.0.0/24"; color="#86b58a"; style=rounded; nat [label="NAT gateway + Elastic IP", fillcolor="#ede9fe"];}
+ subgraph cluster_apriv {label="Private 10.0.1.0/24"; color="#60a5fa"; style=rounded; a [label="EC2 worker A\nm7i-flex.large · AL2023\nFastAPI · MiniLM · SmolLM2\n20 GiB encrypted gp3 EBS", fillcolor="#ffedd5"];}}
+ subgraph cluster_b {label="AZ B · eu-north-1b"; color="#94a3b8"; style=rounded;
+ subgraph cluster_bpub {label="Public 10.0.2.0/24"; color="#86b58a"; style=rounded; bpub [label="ALB subnet B", fillcolor="#ede9fe"];}
+ subgraph cluster_bpriv {label="Private 10.0.3.0/24"; color="#60a5fa"; style=rounded; b [label="EC2 worker B (scale-out)\nm7i-flex.large · AL2023\nFastAPI · MiniLM · SmolLM2\n20 GiB encrypted gp3 EBS", fillcolor="#ffedd5"];}}
+ ep [label="Gateway VPC endpoints\nS3 + DynamoDB", fillcolor="#ede9fe"];
+ {rank=same; nat; bpub} {rank=same; a; b}
+ alb -> a [label="HTTP :8000"]; alb -> b [label="HTTP :8000"]; alb -> bpub [style=dotted,arrowhead=none];
+ asg -> a [style=dashed,label="manages"]; asg -> b [style=dashed];
+ a -> ep; b -> ep; a -> nat [label="egress",constraint=false]; b -> nat [constraint=false]; nat -> igw [constraint=false];
+ }
+ s3 [label="Amazon S3 (private)\nraw / deploy / processed / results", fillcolor="#dcfce7"];
+ ddb [label="DynamoDB\nShared interactive cache · TTL", fillcolor="#dbeafe"];
+ {rank=same; s3; ddb; cw}
+ ep -> s3 [label="dataset + results"]; ep -> ddb [label="query / put"];
+ a -> cw [label="logs"]; b -> cw; alb -> cw [label="metrics"]; cw -> asg [label="scale",style=dashed,constraint=false];
+ iam -> a [style=dashed]; iam -> b [style=dashed]; ssm -> a [style=dashed]; ssm -> b [style=dashed]; cf -> asg [style=dashed,label="provisions"];
+ }
+ browser -> alb [label="HTTP demo traffic"]; internet [label="Hugging Face / package repositories",fillcolor="#e2e8f0"]; igw -> internet [label="outbound downloads",constraint=false];
+}

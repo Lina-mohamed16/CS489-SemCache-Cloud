@@ -1,0 +1,7 @@
+policy,hit_percent,pair_error_percent,mean_ms,p95_ms,llm_calls,illustrative_inference_usd
+no_cache,0,N/A,2429.22,2598.61,24,0.0007404
+exact,33.33,N/A,1611.24,2629.02,16,0.0004899
+semantic_065,58.33,33.33,1051.71,2590.67,10,0.000321
+semantic_080,54.17,20,1154.55,2619.52,11,0.0003522
+semantic_090,45.83,33.33,1295.76,2620.35,13,0.0003972
+verified,54.17,20,1158.29,2597.25,11,0.0003522

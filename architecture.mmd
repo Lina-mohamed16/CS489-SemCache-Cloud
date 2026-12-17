@@ -1,0 +1,42 @@
+flowchart TB
+  U[Team browser / approved IP] -->|HTTP 80| ALB
+  subgraph AWS[ AWS eu-north-1 / Stockholm ]
+    subgraph VPC[ VPC 10.0.0.0/16 ]
+      IGW[Internet gateway]
+      subgraph PUB[Public subnets eu-north-1a 10.0.0.0/24 and eu-north-1b 10.0.2.0/24]
+        ALB[Application Load Balancer / SG 80 from team IP]
+        NAT[NAT gateway in AZ A / EIP]
+      end
+      subgraph PRIV[Private subnets eu-north-1a 10.0.1.0/24 and eu-north-1b 10.0.3.0/24]
+        ASG[Auto Scaling group min 1 max 2 / launch template]
+        A[EC2 worker A / FastAPI / MiniLM + SmolLM2 / encrypted EBS]
+        B[EC2 worker B / same app / on scale-out]
+        ASG -. manages .-> A
+        ASG -. manages .-> B
+      end
+      ALB -->|8000 / worker SG| A
+      ALB -->|8000 / worker SG| B
+      A --> NAT
+      B --> NAT
+      NAT --> IGW
+      E[S3 and DynamoDB gateway endpoints]
+      A --> E
+      B --> E
+    end
+    S3[(S3 private bucket / raw processed results deploy)]
+    DDB[(DynamoDB shared interactive cache)]
+    E --> S3
+    E --> DDB
+    CW[CloudWatch logs dashboard alarms]
+    A --> CW
+    B --> CW
+    ALB --> CW
+    IAM[IAM EC2 instance profile / scoped permissions]
+    IAM -.-> A
+    IAM -.-> B
+    CF[CloudFormation] -. creates .-> VPC
+    SSM[Systems Manager Session Manager] -. secure management .-> A
+    SSM -. secure management .-> B
+    CW -. scaling alarm .-> ASG
+  end
+  IGW --> HF[Hugging Face / model downloads and package repositories]

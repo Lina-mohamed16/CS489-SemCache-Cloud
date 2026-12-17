@@ -1,0 +1,254 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: CS489 SemCache Lab - private EC2 workers, two AZ ALB, shared cache and monitoring
+Parameters:
+  DataBucket:
+    Type: String
+    Description: Existing private versioned S3 bucket containing deploy/app.zip and raw/qqp-validation.parquet
+  AllowedCIDR:
+    Type: String
+    Description: Your public IPv4 address followed by /32 (never 0.0.0.0/0)
+    AllowedPattern: '^([0-9]{1,3}\.){3}[0-9]{1,3}/32$'
+  KeyName:
+    Type: AWS::EC2::KeyPair::KeyName
+  InstanceType:
+    Type: String
+    Default: m7i-flex.large
+    AllowedValues: [m7i-flex.large, c7i-flex.large, t3.small]
+  ImageId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  PrivateWorkers:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true','false']
+    Description: true uses private workers and NAT; false is restricted public-worker fallback
+Conditions:
+  Private: !Equals [!Ref PrivateWorkers, 'true']
+  IsBurstable: !Equals [!Ref InstanceType, t3.small]
+Resources:
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties: {CidrBlock: 10.0.0.0/16, EnableDnsSupport: true, EnableDnsHostnames: true, Tags: [{Key: Name, Value: semcache-vpc}]}
+  IGW:
+    Type: AWS::EC2::InternetGateway
+  Attach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: !Ref VPC, InternetGatewayId: !Ref IGW}
+  PublicA:
+    Type: AWS::EC2::Subnet
+    Properties: {VpcId: !Ref VPC, CidrBlock: 10.0.0.0/24, AvailabilityZone: !Select [0, !GetAZs ''], MapPublicIpOnLaunch: true, Tags: [{Key: Name, Value: semcache-public-a}]}
+  PublicB:
+    Type: AWS::EC2::Subnet
+    Properties: {VpcId: !Ref VPC, CidrBlock: 10.0.2.0/24, AvailabilityZone: !Select [1, !GetAZs ''], MapPublicIpOnLaunch: true, Tags: [{Key: Name, Value: semcache-public-b}]}
+  PrivateA:
+    Type: AWS::EC2::Subnet
+    Properties: {VpcId: !Ref VPC, CidrBlock: 10.0.1.0/24, AvailabilityZone: !Select [0, !GetAZs ''], Tags: [{Key: Name, Value: semcache-private-a}]}
+  PrivateB:
+    Type: AWS::EC2::Subnet
+    Properties: {VpcId: !Ref VPC, CidrBlock: 10.0.3.0/24, AvailabilityZone: !Select [1, !GetAZs ''], Tags: [{Key: Name, Value: semcache-private-b}]}
+  PublicRT:
+    Type: AWS::EC2::RouteTable
+    Properties: {VpcId: !Ref VPC}
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: Attach
+    Properties: {RouteTableId: !Ref PublicRT, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref IGW}
+  PublicAssocA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PublicA, RouteTableId: !Ref PublicRT}
+  PublicAssocB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PublicB, RouteTableId: !Ref PublicRT}
+  EIP:
+    Type: AWS::EC2::EIP
+    Condition: Private
+    DependsOn: Attach
+    Properties: {Domain: vpc}
+  NAT:
+    Type: AWS::EC2::NatGateway
+    Condition: Private
+    Properties: {SubnetId: !Ref PublicA, AllocationId: !GetAtt EIP.AllocationId}
+  PrivateRT:
+    Type: AWS::EC2::RouteTable
+    Properties: {VpcId: !Ref VPC}
+  PrivateRoute:
+    Type: AWS::EC2::Route
+    Condition: Private
+    Properties: {RouteTableId: !Ref PrivateRT, DestinationCidrBlock: 0.0.0.0/0, NatGatewayId: !Ref NAT}
+  PrivateAssocA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PrivateA, RouteTableId: !Ref PrivateRT}
+  PrivateAssocB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PrivateB, RouteTableId: !Ref PrivateRT}
+  S3Endpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VPC
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.s3'
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref PublicRT, !Ref PrivateRT]
+  DynamoEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VPC
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.dynamodb'
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref PublicRT, !Ref PrivateRT]
+  ALBSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: HTTP only from team public IP
+      VpcId: !Ref VPC
+      SecurityGroupIngress: [{IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: !Ref AllowedCIDR}]
+  WorkerSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Application traffic only from ALB
+      VpcId: !Ref VPC
+      SecurityGroupIngress: [{IpProtocol: tcp, FromPort: 8000, ToPort: 8000, SourceSecurityGroupId: !Ref ALBSG}]
+      SecurityGroupEgress: [{IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0},{IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0}]
+  Cache:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: mode, AttributeType: S},{AttributeName: id, AttributeType: S}]
+      KeySchema: [{AttributeName: mode, KeyType: HASH},{AttributeName: id, KeyType: RANGE}]
+      TimeToLiveSpecification: {AttributeName: expires, Enabled: true}
+      SSESpecification: {SSEEnabled: true}
+  Logs:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub '/cs489/${AWS::StackName}', RetentionInDays: 7}
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument: {Version: '2012-10-17', Statement: [{Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: 'sts:AssumeRole'}]}
+      ManagedPolicyArns: [!Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore']
+      Policies:
+        - PolicyName: SemCacheWorkload
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: [!Sub 'arn:${AWS::Partition}:s3:::${DataBucket}/deploy/*', !Sub 'arn:${AWS::Partition}:s3:::${DataBucket}/raw/*', !Sub 'arn:${AWS::Partition}:s3:::${DataBucket}/processed/*', !Sub 'arn:${AWS::Partition}:s3:::${DataBucket}/results/*']
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: [!Sub 'arn:${AWS::Partition}:s3:::${DataBucket}/processed/*', !Sub 'arn:${AWS::Partition}:s3:::${DataBucket}/results/*']
+              - Effect: Allow
+                Action: [dynamodb:Query, dynamodb:PutItem]
+                Resource: !GetAtt Cache.Arn
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${Logs}:log-stream:*'
+  Profile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: {Roles: [!Ref Role]}
+  ALB:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    DependsOn: Attach
+    Properties: {Scheme: internet-facing, Type: application, Subnets: [!Ref PublicA, !Ref PublicB], SecurityGroups: [!Ref ALBSG], LoadBalancerAttributes: [{Key: idle_timeout.timeout_seconds, Value: '120'}]}
+  Target:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties: {VpcId: !Ref VPC, Port: 8000, Protocol: HTTP, TargetType: instance, HealthCheckPath: /health, HealthCheckIntervalSeconds: 30, HealthCheckTimeoutSeconds: 10, HealthyThresholdCount: 2, TargetGroupAttributes: [{Key: deregistration_delay.timeout_seconds, Value: '30'}]}
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties: {LoadBalancerArn: !Ref ALB, Port: 80, Protocol: HTTP, DefaultActions: [{Type: forward, TargetGroupArn: !Ref Target}]}
+  Launch:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        TagSpecifications: [{ResourceType: instance, Tags: [{Key: NetworkRoute, Value: !If [Private, !Ref PrivateRoute, !Ref PublicRoute]}]}]
+        ImageId: !Ref ImageId
+        InstanceType: !Ref InstanceType
+        KeyName: !Ref KeyName
+        IamInstanceProfile: {Arn: !GetAtt Profile.Arn}
+        MetadataOptions: {HttpTokens: required, HttpEndpoint: enabled}
+        CreditSpecification: !If [IsBurstable, {CpuCredits: standard}, !Ref AWS::NoValue]
+        NetworkInterfaces: [{DeviceIndex: 0, AssociatePublicIpAddress: !If [Private, false, true], Groups: [!Ref WorkerSG]}]
+        BlockDeviceMappings: [{DeviceName: /dev/xvda, Ebs: {VolumeSize: 20, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true}}]
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -euxo pipefail
+            exec > >(tee /var/log/semcache-bootstrap.log | logger -t semcache-bootstrap -s 2>/dev/console) 2>&1
+            export AWS_DEFAULT_REGION=${AWS::Region}
+            dnf install -y python3.11 python3.11-pip unzip
+            if ! command -v aws; then dnf install -y awscli-2; fi
+            if ! swapon --show | grep -q /swapfile; then dd if=/dev/zero of=/swapfile bs=1M count=2048; chmod 600 /swapfile; mkswap /swapfile; swapon /swapfile; fi
+            mkdir -p /opt/semcache
+            cd /opt/semcache
+            aws s3 cp s3://${DataBucket}/deploy/app.zip /tmp/app.zip
+            unzip -o /tmp/app.zip -d /opt/semcache
+            python3.11 -m venv /opt/semcache/.venv
+            /opt/semcache/.venv/bin/pip install --upgrade pip
+            /opt/semcache/.venv/bin/pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+            /opt/semcache/.venv/bin/pip install -r requirements.txt
+            cat >/etc/systemd/system/semcache.service <<'EOF'
+            [Unit]
+            Description=SemCache Lab API
+            After=network-online.target
+            [Service]
+            Type=simple
+            WorkingDirectory=/opt/semcache
+            Environment=BUCKET=${DataBucket}
+            Environment=CACHE_TABLE=${Cache}
+            Environment=LOG_GROUP=${Logs}
+            Environment=AWS_DEFAULT_REGION=${AWS::Region}
+            Environment=HF_HOME=/opt/semcache/hf-cache
+            Environment=TORCH_THREADS=2
+            ExecStart=/opt/semcache/.venv/bin/uvicorn app:app --host 0.0.0.0 --port 8000
+            Restart=on-failure
+            RestartSec=15
+            [Install]
+            WantedBy=multi-user.target
+            EOF
+            systemctl daemon-reload
+            systemctl enable --now semcache
+  ASG:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: [Listener, PublicRoute, PublicAssocA, PublicAssocB, PrivateAssocA, PrivateAssocB, S3Endpoint, DynamoEndpoint]
+    Properties:
+      VPCZoneIdentifier: !If [Private, [!Ref PrivateA, !Ref PrivateB], [!Ref PublicA, !Ref PublicB]]
+      MinSize: '1'
+      MaxSize: '2'
+      DesiredCapacity: '1'
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 1200
+      DefaultInstanceWarmup: 600
+      LaunchTemplate: {LaunchTemplateId: !Ref Launch, Version: !GetAtt Launch.LatestVersionNumber}
+      TargetGroupARNs: [!Ref Target]
+      Tags: [{Key: Name, Value: semcache-worker, PropagateAtLaunch: true}]
+  Scale:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref ASG
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification: {PredefinedMetricType: ALBRequestCountPerTarget, ResourceLabel: !Join ['/', [!GetAtt ALB.LoadBalancerFullName, !GetAtt Target.TargetGroupFullName]]}
+        TargetValue: 30
+  Alarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Unhealthy ALB targets detected
+      Namespace: AWS/ApplicationELB
+      MetricName: UnHealthyHostCount
+      Dimensions: [{Name: LoadBalancer, Value: !GetAtt ALB.LoadBalancerFullName},{Name: TargetGroup, Value: !GetAtt Target.TargetGroupFullName}]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${AWS::StackName}-monitoring'
+      DashboardBody: !Sub |
+        {"widgets":[{"type":"metric","x":0,"y":0,"width":12,"height":6,"properties":{"region":"${AWS::Region}","title":"ALB request count","metrics":[["AWS/ApplicationELB","RequestCount","LoadBalancer","${ALB.LoadBalancerFullName}"]],"period":60,"stat":"Sum"}},{"type":"metric","x":12,"y":0,"width":12,"height":6,"properties":{"region":"${AWS::Region}","title":"Response time (seconds)","metrics":[["AWS/ApplicationELB","TargetResponseTime","LoadBalancer","${ALB.LoadBalancerFullName}"]],"period":60,"stat":"Average"}},{"type":"metric","x":0,"y":6,"width":12,"height":6,"properties":{"region":"${AWS::Region}","title":"Healthy targets","metrics":[["AWS/ApplicationELB","HealthyHostCount","TargetGroup","${Target.TargetGroupFullName}","LoadBalancer","${ALB.LoadBalancerFullName}"]],"period":60,"stat":"Maximum"}},{"type":"log","x":12,"y":6,"width":12,"height":6,"properties":{"region":"${AWS::Region}","title":"Application events","query":"SOURCE '${Logs}' | fields @timestamp, @message | sort @timestamp desc | limit 20","view":"table"}}]}
+Outputs:
+  URL: {Value: !Sub 'http://${ALB.DNSName}'}
+  AutoScalingGroup: {Value: !Ref ASG}
+  LogGroup: {Value: !Ref Logs}
+  DashboardName: {Value: !Sub '${AWS::StackName}-monitoring'}
+  Bucket: {Value: !Ref DataBucket}
